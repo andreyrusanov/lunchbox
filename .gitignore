@@ -1,0 +1,13 @@
+config/
+
+# Editor / OS junk
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local-only overrides (e.g. docker-compose.override.yml)
+docker-compose.override.yml
+.env
+.env.local

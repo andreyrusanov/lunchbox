@@ -1,0 +1,108 @@
+# Compose stack for the lunchbox: Ubuntu+Claude+Codex container plus
+# dedicated Postgres and Redis services on a private network.
+#
+# Inside the lunchbox container:
+#   - reach Postgres via host `postgres` (PG* env vars are pre-set so
+#     `psql` connects with no flags)
+#   - reach Redis via host `redis` (alias `rcli` wraps redis-cli with the
+#     right host/port)
+#
+# From the host machine (for debug):
+#   - psql -h localhost -p ${POSTGRES_HOST_PORT:-55432} -U developer
+#   - redis-cli -p ${REDIS_HOST_PORT:-56379}
+#
+# All values come from environment variables exported by the `lunchbox`
+# script. Defaults here are fallbacks for direct `docker compose` use.
+
+services:
+  lunchbox:
+    build:
+      context: .
+      args:
+        USER_UID: "${HOST_UID:-1000}"
+        USER_GID: "${HOST_GID:-1000}"
+        TZ: "${LUNCHBOX_TZ:-Europe/Kyiv}"
+    image: ${LUNCHBOX_IMAGE:-lunchbox:latest}
+    container_name: ${LUNCHBOX_NAME:-lunchbox}
+    hostname: lunchbox
+    init: true
+    stdin_open: true
+    tty: true
+    working_dir: ${LUNCHBOX_MOUNT:-/workspace}
+    # Keep the container alive so `docker compose exec` always has a target.
+    # Interactive shells are launched via the `lunchbox` script using exec.
+    command: ["sleep", "infinity"]
+    environment:
+      TERM: ${TERM:-xterm-256color}
+      TZ: ${LUNCHBOX_TZ:-Europe/Kyiv}
+      LUNCHBOX: "1"
+      # Pre-wired connection info — psql and pg_* tools pick these up.
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-developer}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-developer}
+      PGDATABASE: ${POSTGRES_DB:-developer}
+      DATABASE_URL: "postgres://${POSTGRES_USER:-developer}:${POSTGRES_PASSWORD:-developer}@postgres:5432/${POSTGRES_DB:-developer}"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_URL: "redis://redis:6379"
+    volumes:
+      - lunchbox-home:/home/developer
+      - ${LUNCHBOX_PROJECT:-${HOME}/Projects}:${LUNCHBOX_MOUNT:-/workspace}
+      # Editable-from-host config bind mounts. These overlay specific
+      # subpaths of the home volume so you can edit them with your host
+      # editor. Keep heavy state (npm/go caches, etc.) on the named volume.
+      - ./config/.claude:/home/developer/.claude
+      - ./config/.gitconfig:/home/developer/.gitconfig
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17
+    container_name: ${LUNCHBOX_NAME:-lunchbox}-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-developer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-developer}
+      POSTGRES_DB: ${POSTGRES_DB:-developer}
+      TZ: ${LUNCHBOX_TZ:-Europe/Kyiv}
+      PGTZ: ${LUNCHBOX_TZ:-Europe/Kyiv}
+    ports:
+      # Bind to 127.0.0.1 only — service is dedicated to the lunchbox; the
+      # host port is for local debug, not external exposure.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-55432}:5432"
+    volumes:
+      - lunchbox-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-developer} -d ${POSTGRES_DB:-developer}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: ${LUNCHBOX_NAME:-lunchbox}-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-56379}:6379"
+    volumes:
+      - lunchbox-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  # Explicit `name:` so the actual Docker volume names are stable regardless
+  # of compose's project-prefixing — preserves existing data across renames.
+  lunchbox-home:
+    name: ${LUNCHBOX_VOLUME:-lunchbox-home}
+  lunchbox-postgres:
+    name: ${LUNCHBOX_NAME:-lunchbox}-postgres-data
+  lunchbox-redis:
+    name: ${LUNCHBOX_NAME:-lunchbox}-redis-data

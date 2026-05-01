@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# lunchbox - manage a persistent Ubuntu+Claude+Codex container plus dedicated
+# Postgres and Redis services (docker compose under the hood).
+#
+# Configuration via env vars (override before invoking):
+#   LUNCHBOX_PROJECT     Host directory to mount      (default: $HOME/Projects)
+#   LUNCHBOX_MOUNT       Mount path inside container  (default: /workspace)
+#   LUNCHBOX_NAME        Compose project / container  (default: lunchbox)
+#   LUNCHBOX_IMAGE       Image tag for the lunchbox   (default: lunchbox:latest)
+#   LUNCHBOX_VOLUME      Named volume for $HOME       (default: lunchbox-home)
+#   LUNCHBOX_TZ          IANA timezone                (default: Europe/Kyiv)
+#   LUNCHBOX_SHARE_SSH   Mount host ~/.ssh read-only  (default: 0)
+#   POSTGRES_USER        DB superuser                 (default: developer)
+#   POSTGRES_PASSWORD    DB password                  (default: developer)
+#   POSTGRES_DB          Default database             (default: developer)
+#   POSTGRES_HOST_PORT   Host-side port for Postgres  (default: 55432)
+#   REDIS_HOST_PORT      Host-side port for Redis     (default: 56379)
+#
+# Persistence:
+#   - Lunchbox $HOME          -> volume `lunchbox-home`
+#   - Postgres data dir       -> volume `${LUNCHBOX_NAME}-postgres-data`
+#   - Redis AOF data          -> volume `${LUNCHBOX_NAME}-redis-data`
+#   - Project files           -> bind mount of $LUNCHBOX_PROJECT
+#
+# `lunchbox rebuild` updates the image and recreates the container, keeping
+# all volumes. `lunchbox nuke` wipes the container *and* every volume.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+export LUNCHBOX_PROJECT="${LUNCHBOX_PROJECT:-$HOME/Projects}"
+export LUNCHBOX_MOUNT="${LUNCHBOX_MOUNT:-/workspace}"
+export LUNCHBOX_NAME="${LUNCHBOX_NAME:-lunchbox}"
+export LUNCHBOX_IMAGE="${LUNCHBOX_IMAGE:-lunchbox:latest}"
+export LUNCHBOX_VOLUME="${LUNCHBOX_VOLUME:-lunchbox-home}"
+export LUNCHBOX_TZ="${LUNCHBOX_TZ:-Europe/Kyiv}"
+export LUNCHBOX_SHARE_SSH="${LUNCHBOX_SHARE_SSH:-0}"
+export POSTGRES_USER="${POSTGRES_USER:-developer}"
+export POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-developer}"
+export POSTGRES_DB="${POSTGRES_DB:-developer}"
+export POSTGRES_HOST_PORT="${POSTGRES_HOST_PORT:-55432}"
+export REDIS_HOST_PORT="${REDIS_HOST_PORT:-56379}"
+export HOST_UID="$(id -u)"
+export HOST_GID="$(id -g)"
+
+COMPOSE=(docker compose
+    -f "$SCRIPT_DIR/docker-compose.yml"
+)
+if [[ "$LUNCHBOX_SHARE_SSH" == "1" ]]; then
+    COMPOSE+=(-f "$SCRIPT_DIR/docker-compose.ssh.yml")
+fi
+COMPOSE+=(-p "$LUNCHBOX_NAME" --project-directory "$SCRIPT_DIR")
+
+c_green=$'\e[1;32m'; c_yellow=$'\e[1;33m'; c_red=$'\e[1;31m'; c_reset=$'\e[0m'
+say()  { printf '%s%s%s\n' "$c_green" "$*" "$c_reset"; }
+warn() { printf '%s%s%s\n' "$c_yellow" "$*" "$c_reset" >&2; }
+die()  { printf '%s%s%s\n' "$c_red"   "$*" "$c_reset" >&2; exit 1; }
+
+usage() {
+    cat <<EOF
+Usage: lunchbox <command>
+
+Commands:
+  start       Bring the stack up (lunchbox + postgres + redis) and open a
+              shell. Idempotent. Most-used command - wire to your alias.
+  shell       Open a new shell in the running lunchbox (starts stack if needed).
+  stop        Stop the whole stack (containers paused, data preserved).
+  restart     Restart the stack.
+  status      Show stack status and service ports.
+  build       Build the lunchbox image.
+  rebuild     Rebuild the lunchbox image and recreate the lunchbox container.
+              Postgres and Redis untouched. All volumes preserved.
+  destroy     Remove all containers. Volumes preserved.
+  nuke        Remove containers AND every volume. Destructive.
+  logs [svc]  Tail logs for the stack or a single service (lunchbox|postgres|redis).
+  run <cmd>   Run an arbitrary command inside the lunchbox.
+  psql        Open a psql session against the lunchbox postgres.
+  redis-cli   Open redis-cli against the lunchbox redis.
+  compose ... Pass through to \`docker compose\` for this project.
+
+Connection (from host machine, debug):
+  Postgres : psql -h localhost -p $POSTGRES_HOST_PORT -U $POSTGRES_USER $POSTGRES_DB   (pw: $POSTGRES_PASSWORD)
+  Redis    : redis-cli -p $REDIS_HOST_PORT
+
+Connection (from inside the lunchbox):
+  Postgres : just run \`psql\` (PGHOST/PGUSER/etc are pre-set)
+  Redis    : redis-cli -h redis   (or alias \`rcli\`)
+
+Current configuration:
+  Project mount    : $LUNCHBOX_PROJECT  ->  $LUNCHBOX_MOUNT
+  Compose project  : $LUNCHBOX_NAME
+  Image            : $LUNCHBOX_IMAGE
+  Home volume      : $LUNCHBOX_VOLUME
+  Timezone         : $LUNCHBOX_TZ
+  User UID:GID     : $HOST_UID:$HOST_GID
+  Postgres host    : 127.0.0.1:$POSTGRES_HOST_PORT  (db=$POSTGRES_DB user=$POSTGRES_USER)
+  Redis host       : 127.0.0.1:$REDIS_HOST_PORT
+  Share host SSH   : $([[ "$LUNCHBOX_SHARE_SSH" == "1" ]] && echo yes || echo no)
+EOF
+}
+
+require_project() {
+    [[ -d "$LUNCHBOX_PROJECT" ]] || die "LUNCHBOX_PROJECT not found: $LUNCHBOX_PROJECT"
+}
+
+# Make sure host-side bind-mount sources exist. Docker silently creates a
+# directory when a file bind-mount source is missing, which would shadow
+# .gitconfig with a directory and break things.
+bootstrap_config() {
+    mkdir -p "$SCRIPT_DIR/config/.claude"
+    if [[ ! -e "$SCRIPT_DIR/config/.gitconfig" ]]; then
+        if [[ -f "$SCRIPT_DIR/config/.gitconfig.example" ]]; then
+            cp "$SCRIPT_DIR/config/.gitconfig.example" "$SCRIPT_DIR/config/.gitconfig"
+            warn "Created config/.gitconfig from example - edit it with your name/email."
+        else
+            : > "$SCRIPT_DIR/config/.gitconfig"
+        fi
+    fi
+    if [[ "$LUNCHBOX_SHARE_SSH" == "1" && ! -d "$HOME/.ssh" ]]; then
+        die "LUNCHBOX_SHARE_SSH=1 but \$HOME/.ssh does not exist."
+    fi
+}
+
+lunchbox_running() {
+    [[ "$("${COMPOSE[@]}" ps -q lunchbox 2>/dev/null)" != "" ]] && \
+    [[ "$(docker container inspect -f '{{.State.Running}}' "$LUNCHBOX_NAME" 2>/dev/null || echo false)" == "true" ]]
+}
+
+ensure_up() {
+    require_project
+    bootstrap_config
+    if ! lunchbox_running; then
+        say "Bringing stack up..."
+        "${COMPOSE[@]}" up -d
+    fi
+}
+
+cmd_start() {
+    ensure_up
+    say "Opening shell in $LUNCHBOX_NAME..."
+    "${COMPOSE[@]}" exec -w "$LUNCHBOX_MOUNT" lunchbox zsh -l
+}
+
+cmd_shell() { cmd_start; }
+
+cmd_run() {
+    [[ $# -gt 0 ]] || die "run requires a command"
+    ensure_up
+    "${COMPOSE[@]}" exec -w "$LUNCHBOX_MOUNT" lunchbox "$@"
+}
+
+cmd_psql() {
+    ensure_up
+    "${COMPOSE[@]}" exec lunchbox psql "$@"
+}
+
+cmd_redis() {
+    ensure_up
+    "${COMPOSE[@]}" exec lunchbox redis-cli -h redis "$@"
+}
+
+cmd_stop()    { "${COMPOSE[@]}" stop; }
+cmd_restart() { "${COMPOSE[@]}" restart; }
+cmd_logs()    { "${COMPOSE[@]}" logs -f "$@"; }
+
+cmd_build() {
+    bootstrap_config
+    say "Building lunchbox image (UID=$HOST_UID GID=$HOST_GID TZ=$LUNCHBOX_TZ)..."
+    "${COMPOSE[@]}" build lunchbox
+}
+
+cmd_rebuild() {
+    cmd_build
+    say "Recreating lunchbox container (postgres/redis untouched)..."
+    "${COMPOSE[@]}" up -d --force-recreate --no-deps lunchbox
+}
+
+cmd_status() {
+    "${COMPOSE[@]}" ps
+    echo
+    printf 'Project mount : %s -> %s\n' "$LUNCHBOX_PROJECT" "$LUNCHBOX_MOUNT"
+    printf 'Postgres host : 127.0.0.1:%s (db=%s user=%s)\n' "$POSTGRES_HOST_PORT" "$POSTGRES_DB" "$POSTGRES_USER"
+    printf 'Redis host    : 127.0.0.1:%s\n' "$REDIS_HOST_PORT"
+}
+
+cmd_destroy() {
+    read -r -p "Remove all containers in project $LUNCHBOX_NAME? Volumes kept. [y/N] " ans
+    [[ "$ans" =~ ^[Yy]$ ]] || { warn "Aborted."; return; }
+    "${COMPOSE[@]}" down
+}
+
+cmd_nuke() {
+    read -r -p "${c_red}DESTROY containers AND ALL volumes (home, postgres, redis)? [y/N]${c_reset} " ans
+    [[ "$ans" =~ ^[Yy]$ ]] || { warn "Aborted."; return; }
+    "${COMPOSE[@]}" down -v
+    say "Stack and volumes removed."
+}
+
+cmd_compose() { "${COMPOSE[@]}" "$@"; }
+
+case "${1:-}" in
+    start)              shift; cmd_start   "$@" ;;
+    shell|sh)           shift; cmd_shell   "$@" ;;
+    run)                shift; cmd_run     "$@" ;;
+    psql)               shift; cmd_psql    "$@" ;;
+    redis-cli|rcli)     shift; cmd_redis   "$@" ;;
+    stop)               shift; cmd_stop    "$@" ;;
+    restart)            shift; cmd_restart "$@" ;;
+    status|ps)          shift; cmd_status  "$@" ;;
+    build)              shift; cmd_build   "$@" ;;
+    rebuild)            shift; cmd_rebuild "$@" ;;
+    destroy|rm|down)    shift; cmd_destroy "$@" ;;
+    nuke)               shift; cmd_nuke    "$@" ;;
+    logs)               shift; cmd_logs    "$@" ;;
+    compose)            shift; cmd_compose "$@" ;;
+    ""|help|-h|--help)  usage ;;
+    *) die "Unknown command: $1 (try: lunchbox help)" ;;
+esac

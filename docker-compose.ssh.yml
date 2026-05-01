@@ -1,0 +1,11 @@
+# Optional override: shares the host's ~/.ssh into the container, read-only.
+# Activated by `LUNCHBOX_SHARE_SSH=1`. Read-only is intentional - the host
+# remains the source of truth for keys, and the container can't mutate them.
+#
+# Compose merges this with docker-compose.yml by target path; the new
+# volume entry is appended to the lunchbox service's volumes list.
+
+services:
+  lunchbox:
+    volumes:
+      - ${HOME}/.ssh:/home/developer/.ssh:ro
